@@ -79,7 +79,7 @@ The standard sizes work on every cloud: `vc2-1c-1gb` (Micro), `vc2-1c-2gb` (Star
 | Argument | Environment variable | Default |
 | --- | --- | --- |
 | `token` | `NOCTHOST_TOKEN` | none |
-| `endpoint` | `NOCTHOST_ENDPOINT` | `https://api.nocthost.com` |
+| `endpoint` | `NOCTHOST_ENDPOINT` | `https://api.nocthost.com/v1` (a URL without a path gets `/v1` appended) |
 
 More examples are in [`examples/`](examples) and the full reference is in [`docs/`](docs).
 

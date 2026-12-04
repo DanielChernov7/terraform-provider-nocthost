@@ -84,5 +84,5 @@ output "ssh" {
 
 ### Optional
 
-- `endpoint` (String) API base URL. Defaults to `https://api.nocthost.com`. Can also be set with the `NOCTHOST_ENDPOINT` environment variable.
+- `endpoint` (String) API base URL. Defaults to `https://api.nocthost.com/v1` (API version 1). A URL without a path, such as `https://api.nocthost.com`, gets `/v1` appended; a URL with a path is used as given. Can also be set with the `NOCTHOST_ENDPOINT` environment variable.
 - `token` (String, Sensitive) Personal API key (starts with `nh_`), created in the NoctHost dashboard under Profile, API keys. Can also be set with the `NOCTHOST_TOKEN` environment variable. Not needed for the public catalog data sources (`nocthost_regions`, `nocthost_gpu_plans`).

@@ -5,6 +5,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,47 +17,100 @@ import (
 	"time"
 )
 
-// DefaultEndpoint is the production API base URL from https://nocthost.com/openapi.json.
-const DefaultEndpoint = "https://api.nocthost.com"
+// DefaultEndpoint is the production API base URL, pinned to API version 1.
+const DefaultEndpoint = "https://api.nocthost.com/v1"
+
+// apiVersionPath is appended to an endpoint given without a path.
+const apiVersionPath = "/v1"
+
+// DefaultRetryWait is the base backoff between retries. It doubles per
+// attempt up to MaxRetryWait unless the server sends Retry-After. Tests lower it.
+var DefaultRetryWait = 500 * time.Millisecond
+
+const (
+	// maxRetryWait caps the exponential backoff.
+	maxRetryWait = 8 * time.Second
+	// maxRetryAfter caps a server-sent Retry-After.
+	maxRetryAfter = 60 * time.Second
+)
 
 // Client talks to the NoctHost API.
 type Client struct {
 	Endpoint  string
 	Token     string
 	UserAgent string
+	// ClientTag is sent as X-NoctHost-Client (for example terraform/0.1.2).
+	ClientTag string
 	HTTP      *http.Client
 
-	// MaxRetries is how many times a rate limited (429) or, for safe methods,
-	// a gateway error (502/503/504) response is retried.
+	// MaxRetries is how many times a retryable response or network error is
+	// retried. Which ones are retryable depends on the method, see do.
 	MaxRetries int
-	// RetryWait is the base backoff between retries. It doubles per attempt
-	// unless the server sends Retry-After.
+	// RetryWait is the base backoff between retries.
 	RetryWait time.Duration
 }
 
-// New returns a client with sensible defaults.
-func New(endpoint, token, userAgent string) *Client {
+// NormalizeEndpoint turns a user supplied base URL into the one requests are
+// built on. Empty means DefaultEndpoint. A URL without a path (for example
+// https://api.nocthost.com) gets /v1 appended; a URL that already has a path
+// (https://api.nocthost.com/v1, or a proxy such as https://proxy.example/nocthost)
+// is used as is, without the trailing slash.
+func NormalizeEndpoint(endpoint string) string {
+	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
-		endpoint = DefaultEndpoint
+		return DefaultEndpoint
+	}
+	endpoint = strings.TrimRight(endpoint, "/")
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return endpoint
+	}
+	if u.Path == "" {
+		return endpoint + apiVersionPath
+	}
+	return endpoint
+}
+
+// New returns a client with sensible defaults. version is the provider
+// version (set by goreleaser); empty means "dev". It is sent in User-Agent
+// and X-NoctHost-Client.
+func New(endpoint, token, version string) *Client {
+	if version == "" {
+		version = "dev"
 	}
 	return &Client{
-		Endpoint:   strings.TrimRight(endpoint, "/"),
+		Endpoint:   NormalizeEndpoint(endpoint),
 		Token:      token,
-		UserAgent:  userAgent,
+		UserAgent:  "terraform-provider-nocthost/" + version,
+		ClientTag:  "terraform/" + version,
 		HTTP:       &http.Client{Timeout: 60 * time.Second},
 		MaxRetries: 5,
-		RetryWait:  2 * time.Second,
+		RetryWait:  DefaultRetryWait,
 	}
 }
 
 // ErrNoToken is returned when an authenticated endpoint is called without a token.
 var ErrNoToken = errors.New("no API token configured: set `token` in the provider block or the NOCTHOST_TOKEN environment variable (create a key in the NoctHost dashboard under Profile, API keys)")
 
+// API error codes this client looks at. The full list is in the API docs.
+const (
+	CodeInProgress          = "in_progress"
+	CodeIdempotencyMismatch = "idempotency_mismatch"
+)
+
 // APIError is a non-2xx response from the API.
 type APIError struct {
 	StatusCode int
-	Message    string
-	Details    json.RawMessage
+	// Code is the machine-readable API code (for example in_progress), when the body has one.
+	Code    string
+	Message string
+	Details json.RawMessage
+	// RequestID is the x-request-id response header, when present.
+	RequestID string
+	// RetryAfter is the parsed Retry-After header (0 when absent).
+	RetryAfter time.Duration
+	// Body is the raw response body (capped).
+	Body []byte
 }
 
 func (e *APIError) Error() string {
@@ -64,46 +118,154 @@ func (e *APIError) Error() string {
 	if msg == "" {
 		msg = http.StatusText(e.StatusCode)
 	}
+	out := fmt.Sprintf("NoctHost API error (HTTP %d): %s", e.StatusCode, msg)
 	if len(e.Details) > 0 && string(e.Details) != "null" {
-		return fmt.Sprintf("NoctHost API error (HTTP %d): %s: %s", e.StatusCode, msg, string(e.Details))
+		out += ": " + string(e.Details)
 	}
-	return fmt.Sprintf("NoctHost API error (HTTP %d): %s", e.StatusCode, msg)
+	var extra []string
+	if e.Code != "" {
+		extra = append(extra, "code "+e.Code)
+	}
+	if e.RequestID != "" {
+		extra = append(extra, "request id "+e.RequestID)
+	}
+	if len(extra) > 0 {
+		out += " (" + strings.Join(extra, ", ") + ")"
+	}
+	return out
 }
 
 // IsNotFound reports whether err is an HTTP 404 from the API.
 func IsNotFound(err error) bool {
-	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
+	return statusOf(err) == http.StatusNotFound
 }
 
 // IsConflict reports whether err is an HTTP 409 from the API.
 func IsConflict(err error) bool {
+	return statusOf(err) == http.StatusConflict
+}
+
+// IsTransient reports whether err is worth retrying later: a network error or
+// timeout, a 5xx or a 429. 4xx answers (404, 401, 403, 422...) are not.
+func IsTransient(err error) bool {
+	if err == nil || errors.Is(err, ErrNoToken) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode >= 500 || apiErr.StatusCode == http.StatusTooManyRequests
+	}
+	// Anything else came from the transport (connection refused, reset, timeout)
+	// or from decoding a truncated body.
+	return true
+}
+
+func statusOf(err error) int {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode
+	}
+	return 0
+}
+
+// NewIdempotencyKey returns a random UUID v4 for the Idempotency-Key header.
+func NewIdempotencyKey() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand does not fail on supported platforms; fall back to time.
+		return fmt.Sprintf("tf-%d", time.Now().UnixNano())
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// request is one logical API call.
+type request struct {
+	method string
+	path   string
+	auth   bool
+	body   any
+	out    any
+	// idempotencyKey, when set, is sent as Idempotency-Key on every attempt
+	// and makes a POST safe to retry.
+	idempotencyKey string
 }
 
 func (c *Client) do(ctx context.Context, method, path string, auth bool, body, out any) error {
-	if auth && c.Token == "" {
+	return c.send(ctx, request{method: method, path: path, auth: auth, body: body, out: out})
+}
+
+// retryable decides whether an attempt is retried.
+//
+//   - GET and DELETE: network errors, 429 and 5xx. A repeated DELETE is safe:
+//     the API answers 409 "Already being destroyed", which callers treat as success.
+//   - POST with an Idempotency-Key: network errors, 429, 5xx and 409 in_progress.
+//     The API replays the first response for the same key, so nothing is bought twice.
+//   - Anything else (POST without a key, PATCH): only 429, which the API sends
+//     before doing any work.
+//
+// 422 idempotency_mismatch is never retried.
+func retryable(r request, status int, code string, netErr bool) bool {
+	safe := r.method == http.MethodGet || r.method == http.MethodHead || r.method == http.MethodDelete
+	keyed := r.method == http.MethodPost && r.idempotencyKey != ""
+	if code == CodeIdempotencyMismatch {
+		return false
+	}
+	if netErr {
+		return safe || keyed
+	}
+	if status == http.StatusTooManyRequests {
+		return true
+	}
+	if safe || keyed {
+		switch status {
+		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+	}
+	if keyed && status == http.StatusConflict && code == CodeInProgress {
+		return true
+	}
+	return false
+}
+
+func (c *Client) send(ctx context.Context, r request) error {
+	if r.auth && c.Token == "" {
 		return ErrNoToken
 	}
 
 	var payload []byte
-	if body != nil {
+	if r.body != nil {
 		var err error
-		payload, err = json.Marshal(body)
+		payload, err = json.Marshal(r.body)
 		if err != nil {
 			return fmt.Errorf("encoding request: %w", err)
 		}
 	}
 
-	safe := method == http.MethodGet || method == http.MethodDelete
 	wait := c.RetryWait
+	if wait <= 0 {
+		wait = DefaultRetryWait
+	}
+	backoff := func() time.Duration {
+		d := wait
+		wait *= 2
+		if wait > maxRetryWait {
+			wait = maxRetryWait
+		}
+		return d
+	}
+
 	for attempt := 0; ; attempt++ {
 		var reader io.Reader
 		if payload != nil {
 			reader = bytes.NewReader(payload)
 		}
-		req, err := http.NewRequestWithContext(ctx, method, c.Endpoint+path, reader)
+		req, err := http.NewRequestWithContext(ctx, r.method, c.Endpoint+r.path, reader)
 		if err != nil {
 			return err
 		}
@@ -114,19 +276,22 @@ func (c *Client) do(ctx context.Context, method, path string, auth bool, body, o
 		if c.UserAgent != "" {
 			req.Header.Set("User-Agent", c.UserAgent)
 		}
-		if auth {
+		if c.ClientTag != "" {
+			req.Header.Set("X-NoctHost-Client", c.ClientTag)
+		}
+		if r.idempotencyKey != "" {
+			req.Header.Set("Idempotency-Key", r.idempotencyKey)
+		}
+		if r.auth {
 			req.Header.Set("Authorization", "Bearer "+c.Token)
 		}
 
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
-			// A network error on a non-idempotent request (server create) is
-			// never retried: the request may have been processed.
-			if safe && attempt < c.MaxRetries && ctx.Err() == nil {
-				if sleepErr := sleep(ctx, wait); sleepErr != nil {
+			if ctx.Err() == nil && attempt < c.MaxRetries && retryable(r, 0, "", true) {
+				if sleepErr := sleep(ctx, backoff()); sleepErr != nil {
 					return sleepErr
 				}
-				wait *= 2
 				continue
 			}
 			return err
@@ -134,62 +299,105 @@ func (c *Client) do(ctx context.Context, method, path string, auth bool, body, o
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 		resp.Body.Close()
 		if readErr != nil {
+			if ctx.Err() == nil && attempt < c.MaxRetries && retryable(r, 0, "", true) {
+				if sleepErr := sleep(ctx, backoff()); sleepErr != nil {
+					return sleepErr
+				}
+				continue
+			}
 			return readErr
 		}
 
-		retryable := resp.StatusCode == http.StatusTooManyRequests ||
-			(safe && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout))
-		if retryable && attempt < c.MaxRetries {
-			d := wait
-			if ra := retryAfter(resp.Header.Get("Retry-After")); ra > 0 {
-				d = ra
+		if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+			if r.out != nil && len(data) > 0 {
+				if err := json.Unmarshal(data, r.out); err != nil {
+					return fmt.Errorf("decoding response from %s %s: %w", r.method, r.path, err)
+				}
+			}
+			return nil
+		}
+
+		apiErr := parseAPIError(resp, data)
+		if attempt < c.MaxRetries && retryable(r, resp.StatusCode, apiErr.Code, false) {
+			d := backoff()
+			if apiErr.RetryAfter > 0 {
+				d = apiErr.RetryAfter
 			}
 			if sleepErr := sleep(ctx, d); sleepErr != nil {
 				return sleepErr
 			}
-			wait *= 2
 			continue
 		}
-
-		if resp.StatusCode < 200 || resp.StatusCode > 299 {
-			apiErr := &APIError{StatusCode: resp.StatusCode}
-			var e struct {
-				Error   string          `json:"error"`
-				Message string          `json:"message"`
-				Details json.RawMessage `json:"details"`
-			}
-			if json.Unmarshal(data, &e) == nil {
-				apiErr.Message = e.Error
-				if apiErr.Message == "" {
-					apiErr.Message = e.Message
-				}
-				apiErr.Details = e.Details
-			} else if len(data) > 0 && len(data) < 500 {
-				apiErr.Message = strings.TrimSpace(string(data))
-			}
-			return apiErr
-		}
-
-		if out != nil && len(data) > 0 {
-			if err := json.Unmarshal(data, out); err != nil {
-				return fmt.Errorf("decoding response from %s %s: %w", method, path, err)
-			}
-		}
-		return nil
+		return apiErr
 	}
 }
 
+// parseAPIError understands every error shape the API sends: {error},
+// {error, details}, {error, code, details?} and the Fastify default
+// {statusCode, error, message} where message is the human text.
+func parseAPIError(resp *http.Response, data []byte) *APIError {
+	apiErr := &APIError{
+		StatusCode: resp.StatusCode,
+		RequestID:  resp.Header.Get("X-Request-Id"),
+		RetryAfter: retryAfter(resp.Header.Get("Retry-After")),
+	}
+	if len(data) > 4096 {
+		apiErr.Body = append([]byte(nil), data[:4096]...)
+	} else {
+		apiErr.Body = append([]byte(nil), data...)
+	}
+	var e struct {
+		Error      json.RawMessage `json:"error"`
+		Message    string          `json:"message"`
+		Code       string          `json:"code"`
+		StatusCode *int            `json:"statusCode"`
+		Details    json.RawMessage `json:"details"`
+	}
+	if json.Unmarshal(data, &e) != nil {
+		if len(data) > 0 && len(data) < 500 {
+			apiErr.Message = strings.TrimSpace(string(data))
+		}
+		return apiErr
+	}
+	var errText string
+	if len(e.Error) > 0 {
+		if json.Unmarshal(e.Error, &errText) != nil {
+			errText = string(e.Error)
+		}
+	}
+	apiErr.Code = e.Code
+	apiErr.Details = e.Details
+	switch {
+	case e.Code != "" && errText != "":
+		apiErr.Message = errText
+	case e.StatusCode != nil && e.Message != "":
+		apiErr.Message = e.Message
+	case errText != "":
+		apiErr.Message = errText
+	default:
+		apiErr.Message = e.Message
+	}
+	return apiErr
+}
+
 func retryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
 	if v == "" {
 		return 0
 	}
+	var d time.Duration
 	if s, err := strconv.Atoi(v); err == nil && s >= 0 {
-		return time.Duration(s) * time.Second
+		d = time.Duration(s) * time.Second
+	} else if t, err := http.ParseTime(v); err == nil {
+		d = time.Until(t)
 	}
-	if t, err := http.ParseTime(v); err == nil {
-		return time.Until(t)
+	if d < 0 {
+		return 0
 	}
-	return 0
+	if d > maxRetryAfter {
+		return maxRetryAfter
+	}
+	return d
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -208,39 +416,93 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // Server is a server as returned by the API.
 type Server struct {
-	ID            string  `json:"id"`
-	Label         string  `json:"label"`
-	Status        string  `json:"status"`
-	Provider      string  `json:"provider"`
-	Region        string  `json:"region"`
-	Plan          string  `json:"plan"`
-	Image         string  `json:"image"`
-	IPv4          *string `json:"ipv4"`
-	HourlyPrice   string  `json:"hourlyPrice"`
-	AccessType    string  `json:"accessType"`
-	FailureReason *string `json:"failureReason"`
-	CreatedAt     string  `json:"createdAt"`
+	ID            string            `json:"id"`
+	Label         string            `json:"label"`
+	Status        string            `json:"status"`
+	Provider      string            `json:"provider"`
+	Region        string            `json:"region"`
+	Plan          string            `json:"plan"`
+	Image         string            `json:"image"`
+	AppSlug       *string           `json:"appSlug"`
+	App           *ServerApp        `json:"app"`
+	IPv4          *string           `json:"ipv4"`
+	IPv6          *string           `json:"ipv6"`
+	NAT           *NAT              `json:"nat"`
+	HourlyPrice   string            `json:"hourlyPrice"`
+	AccessType    string            `json:"accessType"`
+	FailureReason *string           `json:"failureReason"`
+	Tags          []string          `json:"tags"`
+	Metadata      map[string]string `json:"metadata"`
+	TrafficCap    *TrafficCap       `json:"trafficCap"`
+	CreatedAt     string            `json:"createdAt"`
+}
+
+// ServerApp is the ready-made app installed on a server (the part this client uses).
+type ServerApp struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
+}
+
+// NAT is how a NoctHost Cloud server without its own public IPv4 is reached:
+// ssh -p <SSHPort> root@<IPv4>, with ports PortStart..PortStart+PortCount-1
+// forwarded to it.
+type NAT struct {
+	IPv4      string `json:"ipv4"`
+	Host      string `json:"host"`
+	SSHPort   int64  `json:"sshPort"`
+	PortStart int64  `json:"portStart"`
+	PortCount int64  `json:"portCount"`
+}
+
+// Address returns the NAT IPv4 (some API paths call it host).
+func (n *NAT) Address() string {
+	if n.IPv4 != "" {
+		return n.IPv4
+	}
+	return n.Host
+}
+
+// TrafficCap is the monthly outbound traffic limit of a server.
+type TrafficCap struct {
+	GB      int64  `json:"gb"`
+	Action  string `json:"action"`
+	Reached bool   `json:"reached"`
 }
 
 // Server statuses.
 const (
 	StatusProvisioning = "PROVISIONING"
 	StatusActive       = "ACTIVE"
+	StatusStopped      = "STOPPED"
+	StatusSuspended    = "SUSPENDED"
+	StatusArchived     = "ARCHIVED"
 	StatusDestroying   = "DESTROYING"
 	StatusDestroyed    = "DESTROYED"
 	StatusError        = "ERROR"
 )
 
+// ProviderNoctHost is the provider id of NoctHost Cloud, the only backend
+// where public IPv4 can be switched on and off.
+const ProviderNoctHost = "nocthost"
+
 // CreateServerRequest is the body of POST /servers.
 type CreateServerRequest struct {
-	Label      string `json:"label"`
-	PlanID     string `json:"planId"`
-	RegionID   string `json:"regionId"`
-	ProviderID string `json:"providerId,omitempty"`
-	OSID       *int64 `json:"osId,omitempty"`
-	AppSlug    string `json:"appSlug,omitempty"`
-	Password   string `json:"password,omitempty"`
-	SSHKey     string `json:"sshKey,omitempty"`
+	Label            string            `json:"label"`
+	PlanID           string            `json:"planId"`
+	RegionID         string            `json:"regionId"`
+	ProviderID       string            `json:"providerId,omitempty"`
+	OSID             *int64            `json:"osId,omitempty"`
+	AppSlug          string            `json:"appSlug,omitempty"`
+	App              string            `json:"app,omitempty"`
+	Password         string            `json:"password,omitempty"`
+	SSHKey           string            `json:"sshKey,omitempty"`
+	SSHPasswordLogin *bool             `json:"sshPasswordLogin,omitempty"`
+	PublicIPv4       *bool             `json:"publicIpv4,omitempty"`
+	TrafficCapGB     *int64            `json:"trafficCapGb,omitempty"`
+	TrafficCapAction string            `json:"trafficCapAction,omitempty"`
+	Tags             []string          `json:"tags,omitempty"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
 }
 
 type serverEnvelope struct {
@@ -249,9 +511,21 @@ type serverEnvelope struct {
 
 // CreateServer deploys one server. The API answers 202 with the server in
 // PROVISIONING state; poll GetServer until it is ACTIVE.
-func (c *Client) CreateServer(ctx context.Context, in CreateServerRequest) (*Server, error) {
+//
+// idempotencyKey is sent as Idempotency-Key on every attempt; empty generates
+// one. With it the request is retried on network errors, 5xx, 429 and 409
+// in_progress: the API returns the first server for a repeated key instead of
+// deploying a second one.
+func (c *Client) CreateServer(ctx context.Context, in CreateServerRequest, idempotencyKey string) (*Server, error) {
+	if idempotencyKey == "" {
+		idempotencyKey = NewIdempotencyKey()
+	}
 	var out serverEnvelope
-	if err := c.do(ctx, http.MethodPost, "/servers", true, in, &out); err != nil {
+	err := c.send(ctx, request{
+		method: http.MethodPost, path: "/servers", auth: true, body: in, out: &out,
+		idempotencyKey: idempotencyKey,
+	})
+	if err != nil {
 		return nil, err
 	}
 	if out.Server == nil || out.Server.ID == "" {
@@ -272,27 +546,96 @@ func (c *Client) GetServer(ctx context.Context, id string) (*Server, error) {
 	return out.Server, nil
 }
 
-// ListServers returns all non-destroyed servers.
-func (c *Client) ListServers(ctx context.Context) ([]Server, error) {
+// ListServersFilter narrows GET /servers. Zero values are not sent.
+type ListServersFilter struct {
+	Tag string
+}
+
+// ListServers returns all non-destroyed servers, optionally filtered.
+func (c *Client) ListServers(ctx context.Context, f ...ListServersFilter) ([]Server, error) {
+	path := "/servers"
+	if len(f) > 0 && f[0].Tag != "" {
+		path += "?" + url.Values{"tag": {f[0].Tag}}.Encode()
+	}
 	var out struct {
 		Servers []Server `json:"servers"`
 	}
-	if err := c.do(ctx, http.MethodGet, "/servers", true, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, path, true, nil, &out); err != nil {
 		return nil, err
 	}
 	return out.Servers, nil
 }
 
-// RenameServer changes the server label.
-func (c *Client) RenameServer(ctx context.Context, id, label string) (*Server, error) {
+// UpdateServerRequest is the body of PATCH /servers/:id. Only fields that are
+// set are sent. Metadata, TrafficCapGB use Clear* to send an explicit null.
+type UpdateServerRequest struct {
+	Label            *string
+	Tags             *[]string
+	Metadata         map[string]string
+	ClearMetadata    bool
+	TrafficCapGB     *int64
+	ClearTrafficCap  bool
+	TrafficCapAction *string
+}
+
+func (u UpdateServerRequest) body() map[string]any {
+	b := map[string]any{}
+	if u.Label != nil {
+		b["label"] = *u.Label
+	}
+	if u.Tags != nil {
+		tags := *u.Tags
+		if tags == nil {
+			tags = []string{}
+		}
+		b["tags"] = tags
+	}
+	if u.ClearMetadata {
+		b["metadata"] = nil
+	} else if u.Metadata != nil {
+		b["metadata"] = u.Metadata
+	}
+	if u.ClearTrafficCap {
+		b["trafficCapGb"] = nil
+	} else if u.TrafficCapGB != nil {
+		b["trafficCapGb"] = *u.TrafficCapGB
+		if u.TrafficCapAction != nil {
+			b["trafficCapAction"] = *u.TrafficCapAction
+		}
+	}
+	return b
+}
+
+// Empty reports whether the update would send nothing.
+func (u UpdateServerRequest) Empty() bool { return len(u.body()) == 0 }
+
+// UpdateServer changes label, tags, metadata or the traffic limit in place.
+func (c *Client) UpdateServer(ctx context.Context, id string, u UpdateServerRequest) (*Server, error) {
 	var out serverEnvelope
-	if err := c.do(ctx, http.MethodPatch, "/servers/"+url.PathEscape(id), true, map[string]string{"label": label}, &out); err != nil {
+	if err := c.do(ctx, http.MethodPatch, "/servers/"+url.PathEscape(id), true, u.body(), &out); err != nil {
 		return nil, err
 	}
 	if out.Server == nil {
 		return c.GetServer(ctx, id)
 	}
 	return out.Server, nil
+}
+
+// RenameServer changes the server label.
+func (c *Client) RenameServer(ctx context.Context, id, label string) (*Server, error) {
+	return c.UpdateServer(ctx, id, UpdateServerRequest{Label: &label})
+}
+
+// AttachPublicIPv4 gives a NoctHost Cloud server its own public IPv4
+// (POST /servers/:id/public-ipv4). The hourly price goes up.
+func (c *Client) AttachPublicIPv4(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodPost, "/servers/"+url.PathEscape(id)+"/public-ipv4", true, map[string]bool{"keepPorts": false}, nil)
+}
+
+// DetachPublicIPv4 moves a NoctHost Cloud server back to IPv6 plus NAT ports
+// (DELETE /servers/:id/public-ipv4).
+func (c *Client) DetachPublicIPv4(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, "/servers/"+url.PathEscape(id)+"/public-ipv4", true, nil, nil)
 }
 
 // DeleteServer starts destroying a server. Billing stops the same hour.

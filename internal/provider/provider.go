@@ -52,7 +52,8 @@ func (p *nocthostProvider) Schema(_ context.Context, _ provider.SchemaRequest, r
 				Sensitive: true,
 			},
 			"endpoint": schema.StringAttribute{
-				MarkdownDescription: "API base URL. Defaults to `" + client.DefaultEndpoint + "`. " +
+				MarkdownDescription: "API base URL. Defaults to `" + client.DefaultEndpoint + "` (API version 1). " +
+					"A URL without a path, such as `https://api.nocthost.com`, gets `/v1` appended; a URL with a path is used as given. " +
 					"Can also be set with the `NOCTHOST_ENDPOINT` environment variable.",
 				Optional: true,
 			},
@@ -87,7 +88,7 @@ func (p *nocthostProvider) Configure(ctx context.Context, req provider.Configure
 		endpoint = cfg.Endpoint.ValueString()
 	}
 
-	c := client.New(endpoint, token, "terraform-provider-nocthost/"+p.version)
+	c := client.New(endpoint, token, p.version)
 	resp.DataSourceData = c
 	resp.ResourceData = c
 }

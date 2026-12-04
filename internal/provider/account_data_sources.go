@@ -5,9 +5,12 @@ import (
 	"sort"
 	"strconv"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/DanielChernov7/terraform-provider-nocthost/internal/client"
 )
 
 // ---------------------------------------------------------------------------
@@ -116,6 +119,7 @@ func NewServersDataSource() datasource.DataSource { return &serversDataSource{} 
 type serversDataSource struct{ baseDataSource }
 
 type serversModel struct {
+	Tag     types.String      `tfsdk:"tag"`
 	Servers []serverItemModel `tfsdk:"servers"`
 }
 
@@ -128,6 +132,9 @@ type serverItemModel struct {
 	PlanID      types.String  `tfsdk:"plan_id"`
 	Image       types.String  `tfsdk:"image"`
 	IPv4        types.String  `tfsdk:"ipv4"`
+	IPv6        types.String  `tfsdk:"ipv6"`
+	NAT         types.Object  `tfsdk:"nat"`
+	Tags        types.List    `tfsdk:"tags"`
 	HourlyPrice types.Float64 `tfsdk:"hourly_price"`
 	CreatedAt   types.String  `tfsdk:"created_at"`
 }
@@ -138,21 +145,37 @@ func (d *serversDataSource) Metadata(_ context.Context, req datasource.MetadataR
 
 func (d *serversDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "All servers on the account that are not destroyed (`GET /servers`). Requires an API token.",
+		MarkdownDescription: "All servers on the account that are not destroyed (`GET /servers`), optionally only those with a tag. Requires an API token.",
 		Attributes: map[string]schema.Attribute{
+			"tag": schema.StringAttribute{
+				Optional:            true,
+				MarkdownDescription: "Only servers that have this tag (`GET /servers?tag=`), for example `customer:42`.",
+			},
 			"servers": schema.ListNestedAttribute{
 				Computed:            true,
 				MarkdownDescription: "Servers, newest first.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"id":           schema.StringAttribute{Computed: true, MarkdownDescription: "Server ID."},
-						"label":        schema.StringAttribute{Computed: true, MarkdownDescription: "Server name."},
-						"status":       schema.StringAttribute{Computed: true, MarkdownDescription: "Server status."},
-						"provider_id":  schema.StringAttribute{Computed: true, MarkdownDescription: "Cloud backend ID."},
-						"region_id":    schema.StringAttribute{Computed: true, MarkdownDescription: "Region code."},
-						"plan_id":      schema.StringAttribute{Computed: true, MarkdownDescription: "Size ID."},
-						"image":        schema.StringAttribute{Computed: true, MarkdownDescription: "Installed OS or app."},
-						"ipv4":         schema.StringAttribute{Computed: true, MarkdownDescription: "Public IPv4 address."},
+						"id":          schema.StringAttribute{Computed: true, MarkdownDescription: "Server ID."},
+						"label":       schema.StringAttribute{Computed: true, MarkdownDescription: "Server name."},
+						"status":      schema.StringAttribute{Computed: true, MarkdownDescription: "Server status."},
+						"provider_id": schema.StringAttribute{Computed: true, MarkdownDescription: "Cloud backend ID."},
+						"region_id":   schema.StringAttribute{Computed: true, MarkdownDescription: "Region code."},
+						"plan_id":     schema.StringAttribute{Computed: true, MarkdownDescription: "Size ID."},
+						"image":       schema.StringAttribute{Computed: true, MarkdownDescription: "Installed OS or app."},
+						"ipv4":        schema.StringAttribute{Computed: true, MarkdownDescription: "Public IPv4 address."},
+						"ipv6":        schema.StringAttribute{Computed: true, MarkdownDescription: "IPv6 address (NoctHost Cloud)."},
+						"nat": schema.SingleNestedAttribute{
+							Computed:            true,
+							MarkdownDescription: "NoctHost Cloud server without its own IPv4: SSH is `ssh -p <ssh_port> root@<ipv4>`. Null otherwise.",
+							Attributes: map[string]schema.Attribute{
+								"ipv4":       schema.StringAttribute{Computed: true, MarkdownDescription: "Shared IPv4 address of the node."},
+								"ssh_port":   schema.Int64Attribute{Computed: true, MarkdownDescription: "Port forwarded to SSH on the server."},
+								"port_start": schema.Int64Attribute{Computed: true, MarkdownDescription: "First forwarded port."},
+								"port_count": schema.Int64Attribute{Computed: true, MarkdownDescription: "Number of forwarded ports."},
+							},
+						},
+						"tags":         schema.ListAttribute{Computed: true, ElementType: types.StringType, MarkdownDescription: "Tags of the server."},
 						"hourly_price": schema.Float64Attribute{Computed: true, MarkdownDescription: "Price per hour in USD."},
 						"created_at":   schema.StringAttribute{Computed: true, MarkdownDescription: "Creation time (RFC 3339)."},
 					},
@@ -162,13 +185,18 @@ func (d *serversDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 	}
 }
 
-func (d *serversDataSource) Read(ctx context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
-	list, err := d.client.ListServers(ctx)
+func (d *serversDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg serversModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	list, err := d.client.ListServers(ctx, client.ListServersFilter{Tag: cfg.Tag.ValueString()})
 	if err != nil {
 		resp.Diagnostics.AddError("Error listing NoctHost servers", err.Error())
 		return
 	}
-	m := serversModel{Servers: []serverItemModel{}}
+	m := serversModel{Tag: cfg.Tag, Servers: []serverItemModel{}}
 	for _, s := range list {
 		item := serverItemModel{
 			ID:         types.StringValue(s.ID),
@@ -179,11 +207,33 @@ func (d *serversDataSource) Read(ctx context.Context, _ datasource.ReadRequest, 
 			PlanID:     stringOrNull(s.Plan),
 			Image:      stringOrNull(s.Image),
 			IPv4:       types.StringNull(),
+			IPv6:       types.StringNull(),
+			NAT:        types.ObjectNull(natAttrTypes),
 			CreatedAt:  stringOrNull(s.CreatedAt),
 		}
 		if s.IPv4 != nil {
 			item.IPv4 = stringOrNull(*s.IPv4)
 		}
+		if s.IPv6 != nil {
+			item.IPv6 = stringOrNull(*s.IPv6)
+		}
+		if s.NAT != nil && s.NAT.Address() != "" {
+			obj, diags := types.ObjectValue(natAttrTypes, map[string]attr.Value{
+				"ipv4":       types.StringValue(s.NAT.Address()),
+				"ssh_port":   types.Int64Value(s.NAT.SSHPort),
+				"port_start": types.Int64Value(s.NAT.PortStart),
+				"port_count": types.Int64Value(s.NAT.PortCount),
+			})
+			resp.Diagnostics.Append(diags...)
+			item.NAT = obj
+		}
+		tags := s.Tags
+		if tags == nil {
+			tags = []string{}
+		}
+		tl, diags := types.ListValueFrom(ctx, types.StringType, tags)
+		resp.Diagnostics.Append(diags...)
+		item.Tags = tl
 		if p, err := strconv.ParseFloat(s.HourlyPrice, 64); err == nil {
 			item.HourlyPrice = types.Float64Value(p)
 		} else {
